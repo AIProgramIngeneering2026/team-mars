@@ -80,22 +80,3 @@ class TimelineDigestTool:
             {"startMs": segments[0]["startMs"], "points": extract_points(segments)}
             for segments in groups.values()
         ]}
-
-
-
-class Registry:
-    def __init__(self, tools):
-        self._tools = dict(tools)
-
-    def operations(self):
-        return tuple(self._tools)
-
-    def get(self, operation):
-        try:
-            return self._tools[operation]
-        except KeyError as exc:
-            raise ProcessingError(
-                "UNKNOWN_OPERATION",
-                f"Неизвестная операция: {operation}",
-                field="operation",
-            ) from exc
