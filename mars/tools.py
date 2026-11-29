@@ -2,6 +2,8 @@ import re
 from typing import List, Protocol
 
 from .errors import ProcessingError
+# Сохраняем прежний импорт mars.tools.Registry для сборки S1 и её тестов.
+from .registry import Registry
 
 
 def validate_transcript(transcript):
