@@ -9,33 +9,15 @@ from .domain import ACTIVE, Job
 from .errors import ApiError
 
 from .job_store import LEASE_SECONDS, ANALYSIS_SECONDS
-
+from .migrations import run_migrations
 
 
 class SQLiteJobs:
     def __init__(self, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = str(path)
-        with self._transaction() as connection:
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY,
-                    client TEXT NOT NULL,
-                    request_key TEXT NOT NULL,
-                    video_id TEXT NOT NULL,
-                    operation TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    result TEXT,
-                    error TEXT,
-                    initial_status TEXT NOT NULL,
-                    response_code INTEGER NOT NULL,
-                    claim_token TEXT,
-                    lease_until REAL,
-                    analysis_deadline REAL,
-                    created_at REAL NOT NULL,
-                    UNIQUE(client, request_key)
-                )
-            """)
+        # Run migrations to ensure schema is up to date
+        run_migrations(self.path)
 
     @contextmanager
     def _transaction(self):
