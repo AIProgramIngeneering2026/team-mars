@@ -36,11 +36,15 @@ class JobStateError(ValueError):
         self.field = field
 
 
-class UnknownOperation(LookupError):
+class UnknownOperation(ProcessingError, LookupError):
     code = "UNKNOWN_OPERATION"
 
     def __init__(self, operation):
-        super().__init__(f"Неизвестная операция: {operation!r}")
+        super().__init__(
+            self.code,
+            f"Неизвестная операция: {operation!r}",
+            field="operation",
+        )
         self.operation = operation
 
 

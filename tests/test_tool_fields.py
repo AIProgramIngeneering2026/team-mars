@@ -12,9 +12,14 @@ from mars.tools import BriefSummaryTool, TimelineDigestTool
 @pytest.mark.parametrize(
     "transcript, expected_field",
     [
+        (None, "transcript"),
         ([], "transcript"),
+        ([{"text": "Текст"}], "transcript[0].startMs"),
+        ([{"startMs": "0", "text": "Текст"}], "transcript[0].startMs"),
         ([{"startMs": -1, "text": "Текст"}],
          "transcript[0].startMs"),
+        ([{"startMs": 0}], "transcript[0].text"),
+        ([{"startMs": 0, "text": 123}], "transcript[0].text"),
         ([{"startMs": 0, "text": "   "}],
          "transcript[0].text"),
         ([{"startMs": 0, "text": "Текст"}, "bad segment"],
