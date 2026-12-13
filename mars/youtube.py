@@ -4,6 +4,8 @@ import logging
 import math
 import time
 from xml.etree.ElementTree import ParseError
+from defusedxml.ElementTree import fromstring
+from defusedxml.common import DefusedXmlException
 
 import requests
 from youtube_transcript_api import (
@@ -26,6 +28,8 @@ REQUEST_SECONDS = 10
 
 
 class BoundedSession(requests.Session):
+    expect_transcript = False
+
     def request(self, method, url, **kwargs):
         kwargs["timeout"] = (REQUEST_SECONDS, REQUEST_SECONDS)
         kwargs["stream"] = True
@@ -43,6 +47,52 @@ class BoundedSession(requests.Session):
             # Библиотека читает Response.text/json. Сохраняем уже ограниченное тело.
             response._content = b"".join(chunks)
             response._content_consumed = True
+
+            if self.expect_transcript:
+            # HTTP-ошибки обрабатывает библиотека YouTube.
+                if response.status_code >= 400:
+                    return response
+
+            # Проверяем статус успешного ответа.
+
+                if response.status_code != 200:
+                    raise ProcessingError(
+                        "TRANSCRIPT_INVALID_RESPONSE",
+                        "Недопустимый HTTP-статус источника субтитров",
+                    )
+
+                # Проверяем обязательный заголовок Content-Type.
+                content_type = (
+                    response.headers.get("Content-Type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+
+                if content_type not in (
+                    "application/xml",
+                    "text/xml",
+                ):
+                    raise ProcessingError(
+                        "TRANSCRIPT_INVALID_RESPONSE",
+                        "Некорректный Content-Type источника субтитров",
+                    )
+
+                # Проверяем содержимое XML.
+                try:
+                    root = fromstring(response.text)
+                except (ParseError, DefusedXmlException) as error:
+                    raise ProcessingError(
+                        "TRANSCRIPT_INVALID_RESPONSE",
+                        "Некорректный XML источника субтитров",
+                    ) from error
+
+                if root.tag != "transcript":
+                    raise ProcessingError(
+                        "TRANSCRIPT_INVALID_RESPONSE",
+                        "Некорректный корневой элемент субтитров",
+                    )
+
             return response
 
 
@@ -90,7 +140,9 @@ class YouTubeTranscriptSource:
                     selected = next(iter(transcripts), None)
                     if selected is None:
                         raise ProcessingError("TRANSCRIPT_UNAVAILABLE", "Субтитры недоступны")
+                session.expect_transcript = True
                 return normalize_transcript(selected.fetch().to_raw_data())
+
         except ProcessingError:
             raise
         except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable, VideoUnplayable, AgeRestricted) as error:
