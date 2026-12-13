@@ -1,8 +1,10 @@
 """Контрактные и регрессионные тесты внешней интеграции"""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
+import time
+
 import pytest
 from youtube_transcript_api._transcripts import Transcript
 
@@ -34,17 +36,41 @@ def run_job(
     body,
     status_code=200,
     content_type="application/xml",
-            ):
+    *,
+    attempt_seconds=None,
+    operation_seconds=None,
+    responder=None,
+    prepare_api=None,
+    stats=None,
+):
     """Выполнение Job через локальный HTTP fake-сервис."""
+
+    stats = {} if stats is None else stats
+    stats.setdefault("requests", 0)
+    stats.setdefault("paths", [])
+    stats_lock = Lock()
+    stop = Event()
+
+    def default_responder(handler, _stop):
+        handler.send_response(status_code)
+        if content_type is not None:
+            handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    handle_request = responder or default_responder
 
     class FakeHandler(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(status_code)
-            if content_type is not None:
-                self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            with stats_lock:
+                stats["requests"] += 1
+                stats["paths"].append(self.path)
+            try:
+                handle_request(self, stop)
+            except OSError:
+                # Клиент мог закрыть соединение после собственного таймаута.
+                pass
 
         def log_message(self, format, *args):
             pass
@@ -64,13 +90,11 @@ def run_job(
                 f"{server.server_port}/transcript"
             )
 
-            def fake_api(http_client):
-                http_client.trust_env = False
-
+            def default_api(http_client, video_id, endpoint):
                 transcript = Transcript(
                     http_client,
-                    VIDEO_ID,
-                    url,
+                    video_id,
+                    endpoint,
                     "English",
                     "en",
                     False,
@@ -82,6 +106,12 @@ def run_job(
                         find_transcript=lambda languages: transcript
                     )
                 )
+
+            api_factory = prepare_api or default_api
+
+            def fake_api(http_client):
+                http_client.trust_env = False
+                return api_factory(http_client, VIDEO_ID, url)
 
             monkeypatch.setattr(
                 "mars.youtube.YouTubeTranscriptApi",
@@ -96,10 +126,16 @@ def run_job(
 
             service = JobService(jobs, registry)
 
+            source_options = {}
+            if attempt_seconds is not None:
+                source_options["attempt_seconds"] = attempt_seconds
+            if operation_seconds is not None:
+                source_options["operation_seconds"] = operation_seconds
+
             dispatcher = Dispatcher(
                 jobs,
                 registry,
-                YouTubeTranscriptSource(),
+                YouTubeTranscriptSource(**source_options),
             )
 
             status, created = service.create(
@@ -112,7 +148,9 @@ def run_job(
             )
 
             assert status == 202
+            run_started = time.monotonic()
             assert dispatcher.run_once() is True
+            stats["run_seconds"] = time.monotonic() - run_started
 
             return service.get(
                 "test-client",
@@ -120,6 +158,8 @@ def run_job(
             )
 
         finally:
+            # Освобождаем обработчики, которые ждут или медленно пишут ответ.
+            stop.set()
             server.shutdown()
             thread.join(timeout=3)
 
@@ -203,3 +243,186 @@ def test_job_with_supported_content_type_completes(
 
     assert job["status"] == "COMPLETED"
     assert job["result"]["points"] == ["Hello world."]
+
+
+SLOW_BODY = b"x" * (65536 * 8)
+
+
+def test_job_times_out_when_server_does_not_respond(
+    tmp_path,
+    monkeypatch,
+):
+    """Соединение установлено, но ответ не приходит в срок попытки."""
+
+    stats = {}
+
+    def no_response(_handler, stop):
+        stop.wait(5)
+
+    job = run_job(
+        tmp_path,
+        monkeypatch,
+        VALID_XML,
+        responder=no_response,
+        attempt_seconds=0.3,
+        operation_seconds=0.6,
+        stats=stats,
+    )
+
+    assert job["status"] == "FAILED"
+    assert job["error"]["code"] == "TRANSCRIPT_TIMEOUT"
+    assert "result" not in job
+    assert stats["requests"] == 2
+    assert stats["run_seconds"] < 1.5
+
+
+def test_job_times_out_while_slow_body_is_read(
+    tmp_path,
+    monkeypatch,
+):
+    """Чтение тела ограничено абсолютным временем попытки."""
+
+    stats = {}
+
+    def slow_body(handler, stop):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/xml")
+        handler.send_header("Content-Length", str(len(SLOW_BODY)))
+        handler.end_headers()
+        for offset in range(0, len(SLOW_BODY), 65536):
+            if stop.wait(0.08):
+                return
+            handler.wfile.write(SLOW_BODY[offset:offset + 65536])
+            handler.wfile.flush()
+
+    job = run_job(
+        tmp_path,
+        monkeypatch,
+        VALID_XML,
+        responder=slow_body,
+        attempt_seconds=0.35,
+        operation_seconds=2.0,
+        stats=stats,
+    )
+
+    assert job["status"] == "FAILED"
+    assert job["error"]["code"] == "TRANSCRIPT_TIMEOUT"
+    assert "result" not in job
+    assert stats["requests"] == 2
+    assert stats["run_seconds"] < 2.0
+
+
+def test_job_times_out_when_body_stalls_after_headers(
+    tmp_path,
+    monkeypatch,
+):
+    """Таймаут чтения тела не превращается в ошибку источника."""
+
+    stats = {}
+
+    def stalled_body(handler, stop):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/xml")
+        handler.send_header("Content-Length", str(len(SLOW_BODY)))
+        handler.end_headers()
+        stop.wait(5)
+
+    job = run_job(
+        tmp_path,
+        monkeypatch,
+        VALID_XML,
+        responder=stalled_body,
+        attempt_seconds=0.3,
+        operation_seconds=1.0,
+        stats=stats,
+    )
+
+    assert job["status"] == "FAILED"
+    assert job["error"]["code"] == "TRANSCRIPT_TIMEOUT"
+    assert "result" not in job
+    assert stats["requests"] == 2
+    assert stats["run_seconds"] < 1.5
+
+
+def test_job_operation_deadline_covers_multiple_network_actions(
+    tmp_path,
+    monkeypatch,
+):
+    """Несколько сетевых действий делят единый бюджет операции."""
+
+    stats = {}
+
+    def respond(handler, stop):
+        if handler.path == "/fast":
+            handler.send_response(200)
+            handler.send_header("Content-Length", "2")
+            handler.end_headers()
+            handler.wfile.write(b"ok")
+            return
+        stop.wait(5)
+
+    def prepare_api(http_client, video_id, endpoint):
+        fast_url = endpoint.rsplit("/", 1)[0] + "/fast"
+        transcript = Transcript(
+            http_client,
+            video_id,
+            endpoint,
+            "English",
+            "en",
+            False,
+            [],
+        )
+
+        def list_transcripts(video_id):
+            # Первое сетевое действие: получение списка субтитров.
+            http_client.get(fast_url)
+            return SimpleNamespace(
+                find_transcript=lambda languages: transcript
+            )
+
+        return SimpleNamespace(list=list_transcripts)
+
+    job = run_job(
+        tmp_path,
+        monkeypatch,
+        VALID_XML,
+        responder=respond,
+        prepare_api=prepare_api,
+        attempt_seconds=2.0,
+        operation_seconds=0.5,
+        stats=stats,
+    )
+
+    assert job["status"] == "FAILED"
+    assert job["error"]["code"] == "TRANSCRIPT_TIMEOUT"
+    assert "result" not in job
+    assert stats["paths"] == ["/fast", "/transcript"]
+    assert stats["run_seconds"] < 1.2
+
+
+def test_job_does_not_retry_after_operation_deadline(
+    tmp_path,
+    monkeypatch,
+):
+    """Повтор не начинается, если общий бюджет операции исчерпан."""
+
+    stats = {}
+
+    def no_response(_handler, stop):
+        stop.wait(5)
+
+    job = run_job(
+        tmp_path,
+        monkeypatch,
+        VALID_XML,
+        responder=no_response,
+        attempt_seconds=1.0,
+        operation_seconds=0.25,
+        stats=stats,
+    )
+
+    assert job["status"] == "FAILED"
+    assert job["error"]["code"] == "TRANSCRIPT_TIMEOUT"
+    assert "result" not in job
+    assert stats["requests"] == 1
+    assert stats["run_seconds"] < 1.0
