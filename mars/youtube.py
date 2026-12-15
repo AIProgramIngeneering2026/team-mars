@@ -27,9 +27,10 @@ from .tools import validate_transcript
 logger = logging.getLogger(__name__)
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 REQUEST_SECONDS = 10
-# Срок одной попытки и единый бюджет всей операции с учётом повторов.
+# Срок одной попытки, число попыток и единый бюджет всей операции.
 ATTEMPT_SECONDS = 10
 OPERATION_SECONDS = 20
+MAX_ATTEMPTS = 2
 
 
 def _is_read_timeout(error):
@@ -244,13 +245,13 @@ class YouTubeTranscriptSource:
 
     def get(self, video_id):
         deadline = time.monotonic() + self.operation_seconds
-        for attempt in range(2):
+        for attempt in range(MAX_ATTEMPTS):
             if time.monotonic() >= deadline:
                 raise ProcessingError("TRANSCRIPT_TIMEOUT", "Источник не ответил вовремя")
             try:
                 return self._fetch(video_id, deadline)
             except ProcessingError as error:
-                if error.code != "TRANSCRIPT_TIMEOUT" or attempt == 1:
+                if error.code != "TRANSCRIPT_TIMEOUT" or attempt + 1 >= MAX_ATTEMPTS:
                     raise
                 # Не начинаем повтор, если общий бюджет операции уже исчерпан.
                 if time.monotonic() >= deadline:
