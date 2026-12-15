@@ -248,6 +248,40 @@ def test_job_with_supported_content_type_completes(
 SLOW_BODY = b"x" * (65536 * 8)
 
 
+def test_job_retries_after_transient_timeout_and_completes(
+    tmp_path,
+    monkeypatch,
+):
+    """После таймаута первой попытки успешный повтор завершает Job."""
+
+    stats = {}
+
+    def timeout_then_success(handler, stop):
+        if stats["requests"] == 1:
+            stop.wait(5)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/xml")
+        handler.send_header("Content-Length", str(len(VALID_XML)))
+        handler.end_headers()
+        handler.wfile.write(VALID_XML)
+
+    job = run_job(
+        tmp_path,
+        monkeypatch,
+        VALID_XML,
+        responder=timeout_then_success,
+        attempt_seconds=0.25,
+        operation_seconds=1.0,
+        stats=stats,
+    )
+
+    assert job["status"] == "COMPLETED"
+    assert job["result"]["points"] == ["Hello world."]
+    assert stats["requests"] == 2
+    assert stats["run_seconds"] < 1.0
+
+
 def test_job_times_out_when_server_does_not_respond(
     tmp_path,
     monkeypatch,
@@ -398,6 +432,34 @@ def test_job_operation_deadline_covers_multiple_network_actions(
     assert "result" not in job
     assert stats["paths"] == ["/fast", "/transcript"]
     assert stats["run_seconds"] < 1.2
+
+
+def test_job_second_attempt_is_bounded_by_operation_deadline(
+    tmp_path,
+    monkeypatch,
+):
+    """Повтор ограничен остатком общего бюджета, а не полным сроком попытки."""
+
+    stats = {}
+
+    def no_response(_handler, stop):
+        stop.wait(5)
+
+    job = run_job(
+        tmp_path,
+        monkeypatch,
+        VALID_XML,
+        responder=no_response,
+        attempt_seconds=0.4,
+        operation_seconds=0.5,
+        stats=stats,
+    )
+
+    assert job["status"] == "FAILED"
+    assert job["error"]["code"] == "TRANSCRIPT_TIMEOUT"
+    assert "result" not in job
+    assert stats["requests"] == 2
+    assert stats["run_seconds"] < 0.75
 
 
 def test_job_does_not_retry_after_operation_deadline(
