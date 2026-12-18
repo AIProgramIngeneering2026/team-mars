@@ -426,3 +426,72 @@ def test_job_does_not_retry_after_operation_deadline(
     assert "result" not in job
     assert stats["requests"] == 1
     assert stats["run_seconds"] < 1.0
+# Практика 7.6 — диагностика отказа внешней зависимости
+
+
+def test_p7_external_failure_diagnostics(tmp_path, monkeypatch, caplog):
+    """Воспроизводимый отказ HTTP API и диагностика по журналу."""
+
+    import json
+    import logging
+
+    stats = {}
+
+    with caplog.at_level(logging.INFO, logger="mars.dispatcher"):
+        job = run_job(
+            tmp_path,
+            monkeypatch,
+            body=b"Service Unavailable",
+            status_code=503,
+            content_type="text/plain",
+            stats=stats,
+        )
+
+    events = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "mars.dispatcher"
+    ]
+
+    # Проверяем фактический исход Job.
+    assert job["status"] == "FAILED"
+    assert job["error"]["code"].startswith("TRANSCRIPT_")
+
+    # Подтверждаем обращение к локальному HTTP fake.
+    assert stats["requests"] >= 1
+
+    # Проверяем последовательность событий.
+    assert [event["event"] for event in events] == [
+        "job_started",
+        "job_failed",
+    ]
+
+    started, failed = events
+
+    # Оба события относятся к одной Job.
+    assert started["job_id"] == job["id"]
+    assert failed["job_id"] == job["id"]
+
+    assert started["operation"] == "brief"
+    assert failed["operation"] == "brief"
+
+    assert started["outcome"] == "STARTED"
+    assert failed["outcome"] == "FAILED"
+
+    # Код ошибки в журнале соответствует состоянию Job.
+    assert failed["error_code"] == job["error"]["code"]
+
+    # Безопасный диагностический вывод.
+    print("\n--- P7.6: JOB EVENTS ---")
+
+    for event in events:
+        print(json.dumps(event, ensure_ascii=False))
+
+    print("\n--- P7.6: RESULT ---")
+    print(json.dumps({
+        "fake_http_status": 503,
+        "requests": stats["requests"],
+        "job_id": job["id"],
+        "job_status": job["status"],
+        "error_code": job["error"]["code"],
+    }, ensure_ascii=False))
