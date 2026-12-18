@@ -12,7 +12,10 @@ from .youtube import YouTubeTranscriptSource
 
 
 def main():
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(
+    level=logging.INFO,
+    format="%(message)s",
+)
     token = os.environ.get("MARS_TOKEN")
     if not token:
         raise SystemExit("Укажите MARS_TOKEN или выполните source .env.example")
