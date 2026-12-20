@@ -59,26 +59,37 @@ class YouTubeAdapterTests(unittest.TestCase):
             self.assertNotIn("private details", str(caught.exception))
 
     def test_timeout_is_retried_once(self):
-        with patch.object(YouTubeTranscriptSource, "_fetch") as fetch:
+        with patch.object(YouTubeTranscriptSource, "_fetch") as fetch, patch(
+            "mars.youtube.time.monotonic",
+            side_effect=[100.0, 100.0, 105.0, 105.0],
+        ):
             fetch.side_effect = [
                 ProcessingError("TRANSCRIPT_TIMEOUT", "timeout"),
                 [{"startMs": 0, "text": "ok"}],
             ]
-            self.assertEqual(YouTubeTranscriptSource().get("abcdefghijk")[0]["text"], "ok")
+            source = YouTubeTranscriptSource(attempt_seconds=2, operation_seconds=20)
+            self.assertEqual(source.get("abcdefghijk")[0]["text"], "ok")
             self.assertEqual(fetch.call_count, 2)
+            # Повтор использует тот же общий deadline операции.
+            self.assertEqual(
+                [call.args[1] for call in fetch.call_args_list],
+                [120.0, 120.0],
+            )
 
     def test_repeated_timeout_stops_after_second_attempt(self):
         with patch.object(YouTubeTranscriptSource, "_fetch") as fetch:
             fetch.side_effect = ProcessingError("TRANSCRIPT_TIMEOUT", "timeout")
-            with self.assertRaises(ProcessingError):
+            with self.assertRaises(ProcessingError) as caught:
                 YouTubeTranscriptSource().get("abcdefghijk")
+            self.assertEqual(caught.exception.code, "TRANSCRIPT_TIMEOUT")
             self.assertEqual(fetch.call_count, 2)
 
     def test_unavailable_transcript_is_not_retried(self):
         with patch.object(YouTubeTranscriptSource, "_fetch") as fetch:
             fetch.side_effect = ProcessingError("TRANSCRIPT_UNAVAILABLE", "unavailable")
-            with self.assertRaises(ProcessingError):
+            with self.assertRaises(ProcessingError) as caught:
                 YouTubeTranscriptSource().get("abcdefghijk")
+            self.assertEqual(caught.exception.code, "TRANSCRIPT_UNAVAILABLE")
             self.assertEqual(fetch.call_count, 1)
 
     def test_sorting_is_stable_and_input_is_unchanged(self):
