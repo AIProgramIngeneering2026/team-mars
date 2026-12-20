@@ -3,7 +3,8 @@
 import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
-
+import json
+from datetime import datetime, timezone
 from mars.dispatcher import Dispatcher
 from mars.errors import ProcessingError
 from mars.tools import BriefSummaryTool, Registry
@@ -54,8 +55,12 @@ def test_invalid_tool_input_logs_field_but_does_not_expose_it(caplog):
         assert dispatcher.run_once() is True
 
     assert transition_statuses(jobs) == ["ANALYZING", "FAILED"]
-    assert "INVALID_TRANSCRIPT" in caplog.text
-    assert "field=transcript[0].text" in caplog.text
+    event = json.loads(caplog.records[-1].getMessage())
+
+    assert event["event"] == "job_failed"
+    assert event["diagnostic_code"] == "INVALID_TRANSCRIPT"
+    assert event["field"] == "transcript[0].text"
+    assert event["error_code"] == "ANALYSIS_FAILED"
 
     public_error = jobs.transition.call_args_list[-1].kwargs["error"]
     assert public_error == {
@@ -72,8 +77,11 @@ def test_unknown_operation_fails_with_explicit_diagnostic(caplog):
         assert dispatcher.run_once() is True
 
     assert transition_statuses(jobs) == ["ANALYZING", "FAILED"]
-    assert "UNKNOWN_OPERATION" in caplog.text
-    assert "field=operation" in caplog.text
+    event = json.loads(caplog.records[-1].getMessage())
+    assert event["event"] == "job_failed"
+    assert event["diagnostic_code"] == "UNKNOWN_OPERATION"
+    assert event["field"] == "operation"
+    assert event["error_code"] == "ANALYSIS_FAILED"
     assert jobs.transition.call_args_list[-1].kwargs["error"]["code"] == "ANALYSIS_FAILED"
 
 
@@ -189,3 +197,133 @@ def test_run_once_with_tool_runner_uses_runner_instead_of_tool():
     tool.run.assert_not_called()
     completed = jobs.transition.call_args_list[-1]
     assert completed.kwargs["result"] == {"points": ["Результат runner."]}
+
+# Практика 7.1 — структурированные события Job
+
+
+def get_job_events(caplog):
+    """Получаем структурированные события Dispatcher."""
+    return [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "mars.dispatcher"
+    ]
+
+
+def test_p7_successful_job_events(caplog):
+    dispatcher, jobs, _ = build_dispatcher()
+
+    with caplog.at_level(logging.INFO, logger="mars.dispatcher"):
+        assert dispatcher.run_once() is True
+
+    events = get_job_events(caplog)
+
+    assert [event["event"] for event in events] == [
+        "job_started",
+        "job_completed",
+    ]
+
+    assert events[0]["outcome"] == "STARTED"
+    assert events[1]["outcome"] == "COMPLETED"
+
+    for event in events:
+        assert event["job_id"] == "job-1"
+        assert event["operation"] == "brief"
+        assert event["level"] == "INFO"
+
+        timestamp = datetime.fromisoformat(event["timestamp"])
+        assert timestamp.utcoffset() == timezone.utc.utcoffset(None)
+
+    assert transition_statuses(jobs) == [
+        "ANALYZING",
+        "COMPLETED",
+    ]
+
+
+def test_p7_failed_job_events(caplog):
+    dispatcher, jobs, source = build_dispatcher()
+
+    source.get.side_effect = ProcessingError(
+        "TRANSCRIPT_UNAVAILABLE",
+        "Artificial secret: P7_SECRET_123",
+        field="video_id",
+    )
+
+    with caplog.at_level(logging.INFO, logger="mars.dispatcher"):
+        assert dispatcher.run_once() is True
+
+    events = get_job_events(caplog)
+
+    assert [event["event"] for event in events] == [
+        "job_started",
+        "job_failed",
+    ]
+
+    failed = events[-1]
+
+    assert failed["job_id"] == "job-1"
+    assert failed["operation"] == "brief"
+    assert failed["level"] == "WARNING"
+    assert failed["outcome"] == "FAILED"
+    assert failed["error_code"] == "TRANSCRIPT_UNAVAILABLE"
+
+    assert transition_statuses(jobs) == ["FAILED"]
+    assert "P7_SECRET_123" not in caplog.text
+
+
+def test_p7_unexpected_error_does_not_leak_secret(caplog):
+    dispatcher, jobs, source = build_dispatcher()
+
+    source.get.side_effect = RuntimeError(
+        "P7_INTERNAL_SECRET_456"
+    )
+
+    with caplog.at_level(logging.INFO, logger="mars.dispatcher"):
+        assert dispatcher.run_once() is True
+
+    events = get_job_events(caplog)
+
+    assert [event["event"] for event in events] == [
+        "job_started",
+        "job_failed",
+    ]
+
+    assert events[-1]["level"] == "ERROR"
+    assert events[-1]["outcome"] == "FAILED"
+    assert events[-1]["error_code"] == "ANALYSIS_FAILED"
+    assert "P7_INTERNAL_SECRET_456" not in caplog.text
+
+
+def test_p7_rejected_completion_is_not_logged_as_success(caplog):
+    dispatcher, jobs, _ = build_dispatcher()
+
+    jobs.transition.side_effect = [True, False]
+
+    with caplog.at_level(logging.INFO, logger="mars.dispatcher"):
+        assert dispatcher.run_once() is True
+
+    events = get_job_events(caplog)
+
+    assert [event["event"] for event in events] == [
+        "job_started",
+        "job_transition_rejected",
+    ]
+
+    assert events[-1]["outcome"] == "NOT_APPLIED"
+    assert events[-1]["target_status"] == "COMPLETED"
+
+    assert not any(
+        event["event"] == "job_completed"
+        for event in events
+    )
+
+
+def test_p7_no_job_produces_no_job_events(caplog):
+    dispatcher, jobs, _ = build_dispatcher()
+
+    jobs.claim.return_value = None
+
+    with caplog.at_level(logging.INFO, logger="mars.dispatcher"):
+        assert dispatcher.run_once() is False
+
+    assert get_job_events(caplog) == []

@@ -2,7 +2,7 @@ import logging
 import threading
 
 from .errors import ProcessingError
-
+from .job_logging import log_job_event
 logger = logging.getLogger(__name__)
 
 
@@ -23,12 +23,26 @@ class Dispatcher:
             return False
 
         job, token = claimed
+
         with self._lock:
             self._current = (job.id, token)
 
         try:
+            log_job_event(
+                logger, "INFO", "job_started", job, "STARTED"
+            )
+
             transcript = self.source.get(job.video_id)
+
             if not self.jobs.transition(job.id, token, "ANALYZING"):
+                log_job_event(
+                    logger,
+                    "WARNING",
+                    "job_transition_rejected",
+                    job,
+                    "NOT_APPLIED",
+                    target_status="ANALYZING",
+                )
                 return True
 
             tool = self.registry.get(job.operation)
@@ -38,50 +52,89 @@ class Dispatcher:
             else:
                 result = self.tool_runner.run(tool, transcript)
 
-            self.jobs.transition(
+            completed = self.jobs.transition(
                 job.id,
                 token,
                 "COMPLETED",
                 result=result,
-                source_starts={segment["startMs"] for segment in transcript},
+                source_starts={
+                    segment["startMs"] for segment in transcript
+                },
             )
 
+            if completed:
+                log_job_event(
+                    logger,
+                    "INFO",
+                    "job_completed",
+                    job,
+                    "COMPLETED",
+                )
+            else:
+                log_job_event(
+                    logger,
+                    "WARNING",
+                    "job_transition_rejected",
+                    job,
+                    "NOT_APPLIED",
+                    target_status="COMPLETED",
+                )
+
         except ProcessingError as error:
-            # field is diagnostic information: it must not be exposed in the Job API.
-            logger.warning(
-                "Job %s: %s (field=%s): %s",
-                job.id,
-                error.code,
-                error.field,
-                error,
-            )
             code = error.code
+
             if code in ("INVALID_TRANSCRIPT", "UNKNOWN_OPERATION"):
                 code = "ANALYSIS_FAILED"
 
             message = "Не удалось выполнить анализ"
+
             if code.startswith("TRANSCRIPT_"):
                 message = "Не удалось получить субтитры"
 
-            self.jobs.transition(
+            failed = self.jobs.transition(
                 job.id,
                 token,
                 "FAILED",
                 error={"code": code, "message": message},
             )
 
+            log_job_event(
+                logger,
+                "WARNING",
+                "job_failed" if failed else "job_transition_rejected",
+                job,
+                "FAILED" if failed else "NOT_APPLIED",
+                error_code=code,
+                diagnostic_code=error.code,
+                field=error.field,
+                target_status=None if failed else "FAILED",
+            )
+
         except Exception:
-            logger.exception("Ошибка обработки Job %s", job.id)
-            self.jobs.transition(
+            failed = self.jobs.transition(
                 job.id,
                 token,
                 "FAILED",
-                error={"code": "ANALYSIS_FAILED", "message": "Не удалось выполнить анализ"},
+                error={
+                    "code": "ANALYSIS_FAILED",
+                    "message": "Не удалось выполнить анализ",
+                },
+            )
+
+            log_job_event(
+                logger,
+                "ERROR",
+                "job_failed" if failed else "job_transition_rejected",
+                job,
+                "FAILED" if failed else "NOT_APPLIED",
+                error_code="ANALYSIS_FAILED",
+                target_status=None if failed else "FAILED",
             )
 
         finally:
             with self._lock:
                 self._current = None
+
             self.jobs.maintain()
 
         return True
