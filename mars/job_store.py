@@ -16,7 +16,8 @@ class JobStore(Protocol):
     Реализации: `SQLiteJobs` (mars.storage) и `InMemoryJobs` (mars.memory).
     """
 
-    def create(self, client: str, key: str, video_id: str, operation: str) -> Tuple[int, dict]:
+    def create(self, client: str, key: str, video_id: str, operation: str,
+               correlation_id: Optional[str] = None) -> Tuple[int, dict]:
         """Создаёт Job или возвращает исходный ответ на повтор того же ключа.
 
         Тот же ключ с другим роликом или режимом даёт `ApiError(409, ...)`.

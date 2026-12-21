@@ -5,10 +5,29 @@ import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
+from .correlation import (
+    new_correlation_id,
+    reset_correlation_id,
+    set_correlation_id,
+)
 from .errors import ApiError
+from .job_logging import log_http_event
 
 MAX_BODY = 16 * 1024
 logger = logging.getLogger(__name__)
+
+
+def _route(path):
+    """Возвращает безопасный шаблон маршрута и job_id, если он есть."""
+
+    parts = path.strip("/").split("/") if path.strip("/") else []
+    if path == "/jobs":
+        return "/jobs", None
+    if len(parts) == 2 and parts[0] == "jobs":
+        return "/jobs/{id}", parts[1]
+    if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel":
+        return "/jobs/{id}/cancel", parts[1]
+    return "/unknown", None
 
 
 def make_server(address, service, token):
@@ -50,33 +69,68 @@ def make_server(address, service, token):
 
         def _handle(self):
             self.connection.settimeout(10)
+            correlation_id = new_correlation_id()
+            self._correlation_id = correlation_id
+            context_token = set_correlation_id(correlation_id)
+            method = self.command
+            route = "/unknown"
+            job_id = None
+            status = 0
             try:
+                path = unquote(urlsplit(self.path).path)
+                route, _ = _route(path)
                 expected = ("Bearer " + token).encode("utf-8")
                 credentials = self.headers.get_all("Authorization", [])
                 if len(credentials) != 1 or not hmac.compare_digest(credentials[0].encode("utf-8"), expected):
                     raise ApiError(401, "UNAUTHORIZED", "Требуется действительный токен")
-                path = unquote(urlsplit(self.path).path)
                 parts = path.strip("/").split("/")
                 if self.command == "POST" and path == "/jobs":
                     payload = self._read_json()
                     keys = self.headers.get_all("Idempotency-Key", [])
                     key = keys[0] if len(keys) == 1 else None
-                    status, body = service.create(client, key, payload)
-                    self._send(status, body, {"Location": "/jobs/" + body["id"]})
+                    status, body = service.create(
+                        client,
+                        key,
+                        payload,
+                        correlation_id=correlation_id,
+                    )
+                    job_id = body.get("id")
+                    self._send(status, body, {"Location": "/jobs/" + job_id})
                 elif self.command == "GET" and len(parts) == 2 and parts[0] == "jobs":
-                    self._send(200, service.get(client, parts[1]))
+                    status = 200
+                    body = service.get(client, parts[1])
+                    job_id = body.get("id")
+                    self._send(status, body)
                 elif self.command == "POST" and len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel":
-                    self._send(200, service.cancel(client, parts[1]))
+                    status = 200
+                    body = service.cancel(client, parts[1])
+                    job_id = body.get("id")
+                    self._send(status, body)
                 else:
                     raise ApiError(404, "JOB_NOT_FOUND", "Ресурс не найден")
             except ApiError as error:
+                status = error.status
                 headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else {}
                 self._send(error.status, error.body(), headers)
             except (TimeoutError, ConnectionError):
+                status = 0
                 self.close_connection = True
             except Exception:
-                logger.exception("Ошибка HTTP-запроса")
+                status = 500
                 self._send(500, {"error": {"code": "INTERNAL_ERROR", "message": "Внутренняя ошибка"}})
+            finally:
+                level = "ERROR" if status >= 500 else "INFO"
+                log_http_event(
+                    logger,
+                    level,
+                    "http_request_completed",
+                    correlation_id,
+                    method=method,
+                    route=route,
+                    status=status,
+                    job_id=job_id,
+                )
+                reset_correlation_id(context_token)
 
         def _send(self, status, body, headers=None):
             encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -84,6 +138,7 @@ def make_server(address, service, token):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Correlation-ID", self._correlation_id)
             for name, value in (headers or {}).items():
                 self.send_header(name, value)
             self.end_headers()
@@ -91,6 +146,7 @@ def make_server(address, service, token):
             self.close_connection = True
 
         def log_message(self, message, *args):
-            logger.info(message, *args)
+            # Не пишем строку запроса: она может содержать пользовательские данные.
+            pass
 
     return ThreadingHTTPServer(address, Handler)

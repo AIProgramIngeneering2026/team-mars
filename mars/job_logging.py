@@ -45,6 +45,11 @@ def log_job_event(
         "outcome": outcome,
     }
 
+    correlation_id = getattr(job, "correlation_id", None)
+
+    if correlation_id is not None:
+        record["correlation_id"] = correlation_id
+
     if error_code is not None:
         record["error_code"] = error_code
 
@@ -58,6 +63,38 @@ def log_job_event(
 
     if target_status is not None:
         record["target_status"] = target_status
+
+    logger.log(
+        getattr(__import__("logging"), level),
+        json.dumps(record, ensure_ascii=False),
+    )
+
+
+def log_http_event(
+    logger,
+    level,
+    event,
+    correlation_id,
+    *,
+    method,
+    route,
+    status,
+    job_id=None,
+):
+    """Пишет безопасное событие HTTP-запроса без заголовков и тела."""
+
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "level": level,
+        "event": event,
+        "correlation_id": correlation_id,
+        "method": method,
+        "route": route,
+        "status": status,
+    }
+
+    if job_id is not None:
+        record["job_id"] = job_id
 
     logger.log(
         getattr(__import__("logging"), level),

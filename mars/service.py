@@ -6,9 +6,17 @@ class JobService:
         self.jobs = jobs
         self.registry = registry
 
-    def create(self, client, key, payload):
+    def create(self, client, key, payload, correlation_id=None):
         video_id, operation = parse_request(payload, key, self.registry.operations())
-        return self.jobs.create(client, key, video_id, operation)
+        if correlation_id is None:
+            return self.jobs.create(client, key, video_id, operation)
+        return self.jobs.create(
+            client,
+            key,
+            video_id,
+            operation,
+            correlation_id=correlation_id,
+        )
 
     def get(self, client, job_id):
         return self.jobs.get(client, job_id).public()

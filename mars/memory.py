@@ -26,7 +26,7 @@ class InMemoryJobs:
             raise ApiError(404, "JOB_NOT_FOUND", "Задание не найдено")
         return record
 
-    def create(self, client, key, video_id, operation):
+    def create(self, client, key, video_id, operation, correlation_id=None):
         with self._lock:
             existing = self._keys.get((client, key))
             if existing is not None:
@@ -35,7 +35,8 @@ class InMemoryJobs:
                     raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Ключ уже использован с другими параметрами")
                 return 202, {"id": record["job"].id, "status": record["initial_status"]}
             job = Job(id=str(uuid.uuid4()), client=client, video_id=video_id,
-                      operation=operation, status="CREATED")
+                      operation=operation, status="CREATED",
+                      correlation_id=correlation_id)
             self._records[job.id] = {
                 "job": job, "client": client, "initial_status": "CREATED",
                 "order": next(self._order), "token": None,

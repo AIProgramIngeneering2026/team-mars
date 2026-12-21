@@ -1,6 +1,7 @@
 import logging
 import threading
 
+from .correlation import reset_correlation_id, set_correlation_id
 from .errors import ProcessingError
 from .job_logging import log_job_event
 logger = logging.getLogger(__name__)
@@ -23,6 +24,9 @@ class Dispatcher:
             return False
 
         job, token = claimed
+        correlation_token = set_correlation_id(
+            getattr(job, "correlation_id", None)
+        )
 
         with self._lock:
             self._current = (job.id, token)
@@ -135,6 +139,7 @@ class Dispatcher:
             with self._lock:
                 self._current = None
 
+            reset_correlation_id(correlation_token)
             self.jobs.maintain()
 
         return True

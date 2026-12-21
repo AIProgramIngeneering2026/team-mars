@@ -54,6 +54,7 @@ class Job:
     status: str
     result: Optional[dict] = None
     error: Optional[dict] = None
+    correlation_id: Optional[str] = None
 
     def __post_init__(self):
         # Проверяем также снимки, восстановленные хранилищем, и новые Job S5.

@@ -40,6 +40,7 @@ class SQLiteJobs:
             operation=row["operation"], status=row["status"],
             result=json.loads(row["result"]) if row["result"] is not None else None,
             error=json.loads(row["error"]) if row["error"] is not None else None,
+            correlation_id=row["correlation_id"],
         )
 
     @staticmethod
@@ -63,7 +64,7 @@ class SQLiteJobs:
             raise ApiError(404, "JOB_NOT_FOUND", "Задание не найдено")
         return row
 
-    def create(self, client, key, video_id, operation):
+    def create(self, client, key, video_id, operation, correlation_id=None):
         # Проверка повторного ключа и создание Job выполняются в одной транзакции.
         with self._transaction() as connection:
             row = connection.execute(
@@ -81,11 +82,12 @@ class SQLiteJobs:
             connection.execute("""
                 INSERT INTO jobs (
                     id, client, request_key, video_id, operation, status,
-                    result, initial_status, response_code, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    result, initial_status, response_code, created_at,
+                    correlation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 job_id, client, key, video_id, operation, status,
-                result, status, response_code, time.time(),
+                result, status, response_code, time.time(), correlation_id,
             ))
             return response_code, {"id": job_id, "status": status}
 
